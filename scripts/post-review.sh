@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Expects GH_TOKEN, REPO, PR_NUMBER and HEAD_SHA in the environment.
-WORK_DIR="${REVIEW_WORK_DIR:-/tmp}"
-REVIEW_FILE="${WORK_DIR}/review.json"
-SORTED_FILE="${WORK_DIR}/review_sorted.json"
-ERROR_FILE="${WORK_DIR}/review_error.txt"
-BOT_MARKER="🤖 **Claude Code Review**"
-FAILED=0
+REVIEW_FILE="/tmp/review.json"
 
 if [ ! -f "$REVIEW_FILE" ]; then
-  echo "::error::No review file generated"
+  echo "No review file generated"
   exit 1
 fi
 
@@ -24,111 +18,80 @@ COMMENT_COUNT=$(jq length "$REVIEW_FILE")
 echo "Posting ${COMMENT_COUNT} review comments..."
 
 if [ "$COMMENT_COUNT" -eq 0 ]; then
-  gh pr comment "$PR_NUMBER" --repo "$REPO" --body "${BOT_MARKER} — No issues found. Looks good!"
+  gh pr comment "$PR_NUMBER" --repo "$REPO" --body "🤖 **Claude Code Review** — No issues found. Looks good!"
   echo "Posted 'no issues' summary"
   exit 0
 fi
 
-# List every line of the new file version that a diff shows, as "path<TAB>line".
-diff_lines() {
-  awk '
-    /^diff --git / { in_hunk = 0; path = ""; next }
-    !in_hunk && /^\+\+\+ / { path = substr($0, 5); sub(/\t$/, "", path); sub(/^b\//, "", path); next }
-    /^@@ / { split($3, n, ","); line = substr(n[1], 2) + 0; in_hunk = 1; next }
-    !in_hunk || path == "/dev/null" { next }
-    /^[ +]/ { print path "\t" line; line++ }
-  ' "$1"
-}
+# Separate general comments (file=null) from inline comments
+GENERAL_COMMENTS=$(jq '[.[] | select(.file == null or .line == null)]' "$REVIEW_FILE")
+INLINE_COMMENTS=$(jq '[.[] | select(.file != null and .line != null)]' "$REVIEW_FILE")
 
-diff_lines "${WORK_DIR}/pr_diff_u3.patch" > "${WORK_DIR}/lines_u3.tsv"
-diff_lines "${WORK_DIR}/pr_diff_u10.patch" > "${WORK_DIR}/lines_u10.tsv"
+GENERAL_COUNT=$(echo "$GENERAL_COMMENTS" | jq length)
+INLINE_COUNT=$(echo "$INLINE_COMMENTS" | jq length)
 
-# Sort comments by where they can be posted:
-#   general - not tied to a line
-#   batch   - line is in GitHub's own diff (3 lines of context), always accepted
-#   single  - line is only in the 10-line context, GitHub may reject it
-#   outside - line is not in the diff, cannot be inline
-jq --rawfile u3 "${WORK_DIR}/lines_u3.tsv" --rawfile u10 "${WORK_DIR}/lines_u10.tsv" '
-  def lineset: split("\n") | map({key: ., value: true}) | from_entries;
-  ($u3 | lineset) as $near | ($u10 | lineset) as $wide |
-  map(
-    "\(.file)\t\(.line)" as $key |
-    . + {kind: (
-      if .file == null or .line == null then "general"
-      elif $near[$key] then "batch"
-      elif $wide[$key] then "single"
-      else "outside" end
-    )}
-  ) | group_by(.kind) | map({key: .[0].kind, value: .}) | from_entries
-' "$REVIEW_FILE" > "$SORTED_FILE"
-
-count() { jq --arg k "$1" '.[$k] // [] | length' "$SORTED_FILE"; }
-item() { jq -c --arg k "$1" --argjson i "$2" '.[$k][$i]' "$SORTED_FILE"; }
-
-# post_comment <text>: plain PR comment
-post_comment() {
-  if printf '%s\n\n%s\n' "$BOT_MARKER" "$1" | gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file -; then
-    echo "Comment posted"
-  else
-    echo "::warning::Could not post a comment"
-    FAILED=$((FAILED + 1))
-  fi
-  sleep 0.3
-}
-
-# post_with_location <item>: plain PR comment that names the file and line
-post_with_location() {
-  post_comment "$(echo "$1" | jq -r '"**`\(.file):\(.line)`** — \(.body)"')"
-}
-
-# post_inline <item>: single inline comment, or a plain one if GitHub rejects it
-post_inline() {
-  if echo "$1" | jq --arg commit "$HEAD_SHA" --arg marker "$BOT_MARKER" '{
-      commit_id: $commit,
-      path: .file,
-      line: (.line | tonumber),
-      side: "RIGHT",
-      body: ($marker + "\n\n" + .body)
-    }' | gh api --method POST "/repos/${REPO}/pulls/${PR_NUMBER}/comments" --input - > /dev/null 2> "$ERROR_FILE"; then
-    echo "Inline comment posted: $(echo "$1" | jq -r '"\(.file):\(.line)"')"
+# Post general comments as PR comments
+if [ "$GENERAL_COUNT" -gt 0 ]; then
+  for i in $(seq 0 $((GENERAL_COUNT - 1))); do
+    echo "$GENERAL_COMMENTS" | jq -r ".[$i].body" | gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file -
+    echo "General comment $((i + 1))/${GENERAL_COUNT}: posted"
     sleep 0.3
-  else
-    echo "Inline comment rejected, posting as a plain comment: $(head -c 300 "$ERROR_FILE")"
-    post_with_location "$1"
-  fi
-}
-
-for ((i = 0; i < $(count general); i++)); do
-  post_comment "$(item general "$i" | jq -r '.body')"
-done
-
-# Post inline comments as one PR review
-BATCH_COUNT=$(count batch)
-if [ "$BATCH_COUNT" -gt 0 ]; then
-  if jq --arg commit "$HEAD_SHA" --arg marker "$BOT_MARKER" '{
-      commit_id: $commit,
-      body: $marker,
-      event: "COMMENT",
-      comments: [.batch[] | {path: .file, line: (.line | tonumber), side: "RIGHT", body: .body}]
-    }' "$SORTED_FILE" | gh api --method POST "/repos/${REPO}/pulls/${PR_NUMBER}/reviews" --input - > /dev/null 2> "$ERROR_FILE"; then
-    echo "Posted review with ${BATCH_COUNT} inline comments"
-  else
-    echo "Batch review failed, posting comments one by one: $(head -c 300 "$ERROR_FILE")"
-    for ((i = 0; i < BATCH_COUNT; i++)); do
-      post_inline "$(item batch "$i")"
-    done
-  fi
+  done
 fi
 
-for ((i = 0; i < $(count single); i++)); do
-  post_inline "$(item single "$i")"
-done
+# Post inline comments as a single PR review (batch)
+if [ "$INLINE_COUNT" -gt 0 ]; then
+  # Build the comments array for the review API
+  REVIEW_COMMENTS=$(echo "$INLINE_COMMENTS" | jq '[.[] | {
+    path: .file,
+    line: .line,
+    side: "RIGHT",
+    body: .body
+  }]')
 
-for ((i = 0; i < $(count outside); i++)); do
-  post_with_location "$(item outside "$i")"
-done
+  # Combine all inline comments into one review body
+  REVIEW_BODY="🤖 **Claude Code Review**"
 
-if [ "$FAILED" -gt 0 ]; then
-  echo "::error::${FAILED} of ${COMMENT_COUNT} comments could not be posted"
-  exit 1
+  # Use GitHub API to create a review with all inline comments at once
+  BATCH_OK=1
+  jq -n \
+    --arg commit_id "$HEAD_SHA" \
+    --arg body "$REVIEW_BODY" \
+    --argjson comments "$REVIEW_COMMENTS" \
+    --arg event "COMMENT" \
+    '{
+      commit_id: $commit_id,
+      body: $body,
+      event: $event,
+      comments: $comments
+    }' | gh api \
+      --method POST \
+      -H "Accept: application/vnd.github+json" \
+      "/repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+      --input - 2>/tmp/review_error.txt || BATCH_OK=0
+
+  if [ "$BATCH_OK" -eq 1 ]; then
+    echo "Posted review with ${INLINE_COUNT} inline comments"
+  else
+    echo "Batch review failed, posting comments one by one..."
+    cat /tmp/review_error.txt
+    for i in $(seq 0 $((INLINE_COUNT - 1))); do
+      # Retry inline first, so one bad line does not affect the other comments
+      if echo "$INLINE_COMMENTS" | jq --arg commit_id "$HEAD_SHA" \
+        ".[$i] | {commit_id: \$commit_id, path: .file, line: .line, side: \"RIGHT\", body: .body}" \
+        | gh api --method POST "/repos/${REPO}/pulls/${PR_NUMBER}/comments" --input - > /dev/null; then
+        echo "Inline comment $((i + 1))/${INLINE_COUNT}: posted"
+        sleep 0.3
+        continue
+      fi
+
+      FILE=$(echo "$INLINE_COMMENTS" | jq -r ".[$i].file")
+      LINE=$(echo "$INLINE_COMMENTS" | jq -r ".[$i].line")
+      BODY=$(echo "$INLINE_COMMENTS" | jq -r ".[$i].body")
+      FALLBACK="**\`${FILE}:${LINE}\`** — ${BODY}"
+      echo "$FALLBACK" | gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file -
+      echo "Fallback comment $((i + 1))/${INLINE_COUNT}: posted"
+      sleep 0.3
+    done
+  fi
 fi
