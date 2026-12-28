@@ -72,5 +72,5 @@ jobs:
 2. Checks out the consumer repo and this shared repo
 3. Merges base + project-specific review guidelines
 4. Generates a diff between the PR branches
-5. Runs Claude to review the diff and produce structured JSON feedback
+5. Runs Claude to check the architecture against the rest of the repo, then review the diff, and produce structured JSON feedback
 6. Posts review comments (inline and general) back to the PR

@@ -73,9 +73,18 @@ if [ "$INLINE_COUNT" -gt 0 ]; then
   if [ "$BATCH_OK" -eq 1 ]; then
     echo "Posted review with ${INLINE_COUNT} inline comments"
   else
-    echo "Batch review failed, falling back to individual comments..."
+    echo "Batch review failed, posting comments one by one..."
     cat /tmp/review_error.txt
     for i in $(seq 0 $((INLINE_COUNT - 1))); do
+      # Retry inline first, so one bad line does not affect the other comments
+      if echo "$INLINE_COMMENTS" | jq --arg commit_id "$HEAD_SHA" \
+        ".[$i] | {commit_id: \$commit_id, path: .file, line: .line, side: \"RIGHT\", body: .body}" \
+        | gh api --method POST "/repos/${REPO}/pulls/${PR_NUMBER}/comments" --input - > /dev/null; then
+        echo "Inline comment $((i + 1))/${INLINE_COUNT}: posted"
+        sleep 0.3
+        continue
+      fi
+
       FILE=$(echo "$INLINE_COMMENTS" | jq -r ".[$i].file")
       LINE=$(echo "$INLINE_COMMENTS" | jq -r ".[$i].line")
       BODY=$(echo "$INLINE_COMMENTS" | jq -r ".[$i].body")
